@@ -6,8 +6,16 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-12
+
+Состав: плата **ревизия F**, прошивка **1.1.0**, DDS Studio **0.3.1**.
+
+### Добавлено
+- План развития по версиям с отметками о проверке: [ROADMAP.md](ROADMAP.md).
+- DDS Studio **0.3.1**: установщик Windows с ярлыком на рабочем столе.
+
 ### Изменено
-- DDS Studio **0.3.0**: настольное приложение переписано на egui (без WebView и Node), Tauri удалён, веб-режим остался. Windows — `.zip` с `DDS Studio.exe` вместо установщиков. Подробно — [studio/CHANGELOG.md](studio/CHANGELOG.md).
+- DDS Studio **0.3.0**: настольное приложение переписано на egui (без WebView и Node), Tauri удалён, веб-режим остался. Подробно — [studio/CHANGELOG.md](studio/CHANGELOG.md).
 
 ## [1.0.0] - 2026-11-09
 
