@@ -7,9 +7,11 @@ add_executable(dds_core_tests
     test_dip.c
     test_debounce.c
     test_cmdline.c
+    test_romsum.c
     ../src/core/cmdline.c
     ../src/core/freq.c
-    ../src/core/debounce.c)
+    ../src/core/debounce.c
+    ../src/core/romsum.c)
 
 target_include_directories(dds_core_tests PRIVATE ../src)
 target_compile_features(dds_core_tests PRIVATE c_std_11)

@@ -13,6 +13,8 @@ int main(void)
     test_debounce();
     printf("cmdline\n");
     test_cmdline();
+    printf("romsum\n");
+    test_romsum();
 
     printf("%d checks, %d failures\n", g_unit_checks, g_unit_failures);
     return g_unit_failures == 0 ? 0 : 1;

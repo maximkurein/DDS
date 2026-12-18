@@ -33,5 +33,6 @@ void test_freq(void);
 void test_dip(void);
 void test_debounce(void);
 void test_cmdline(void);
+void test_romsum(void);
 
 #endif /* TESTS_UNIT_H */

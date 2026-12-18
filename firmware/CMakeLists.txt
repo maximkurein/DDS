@@ -12,7 +12,7 @@
 
 cmake_minimum_required(VERSION 3.21)
 project(dds_fw
-    VERSION 1.1.0
+    VERSION 1.1.1
     DESCRIPTION "DDS 48-52 MHz controller firmware (1887VE7T + 1508PL8T)"
     LANGUAGES C)
 
@@ -79,6 +79,7 @@ add_executable(dds_fw
     src/core/cmdline.c
     src/core/debounce.c
     src/core/freq.c
+    src/core/romsum.c
     src/drivers/board.c
     src/drivers/osccal.c
     src/drivers/pl8t.c

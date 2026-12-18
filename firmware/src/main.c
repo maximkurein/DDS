@@ -7,11 +7,13 @@
  */
 #include <avr/interrupt.h>
 #include <avr/io.h>
+#include <avr/pgmspace.h>
 #include <avr/wdt.h>
 #include <stdint.h>
 
 #include "app/app.h"
 #include "app/remote.h"
+#include "core/romsum.h"
 #include "dds_config.h"
 #include "drivers/board.h"
 #include "drivers/osccal.h"
@@ -37,6 +39,21 @@ void early_init(void)
     wdt_disable();
 }
 
+/** Байт flash по 32-битному адресу (ELPM: вся flash 128 КБ). */
+static uint8_t rom_read(uint32_t addr)
+{
+#if DDS_WDT
+    if ((addr & 0x0FFFu) == 0u) {
+        wdt_reset();
+    }
+#endif
+    return pgm_read_byte_far(addr);
+}
+
+/** Результат проверки ПЗУ при старте: 1 — КС совпала (как F_TEST_OK в PriborTL7). */
+uint8_t g_rom_ok;
+romsum_t g_romsum;
+
 int main(void)
 {
     uint8_t cal;
@@ -49,6 +66,11 @@ int main(void)
     uart_log_init();
     systick_init();
     spi_init();
+    /* Проверка ПЗУ, как ROMTest() в PriborTL7: сумма слов 0x00000…0x1FFFD
+     * против эталона в 0x1FFFE (его пишет DDS Studio). Ошибка КС не
+     * останавливает прибор — только сообщение и g_rom_ok = 0. До включения
+     * сторожа: проход по 128 КБ занимает доли секунды. */
+    g_rom_ok = romsum_check(rom_read, &g_romsum) ? 1u : 0u;
 #if DDS_WDT
     wdt_enable(DDS_WDT_TIMEOUT);
 #endif
@@ -57,6 +79,8 @@ int main(void)
     LOG("\r\nDDS 48-52 MHz, fw " DDS_FW_VERSION "\r\n");
     LOG("[boot] MCUCSR=0x%02X OSCCAL=0x%02X (%s)\r\n", s_reset_cause, cal,
         cal_res == OSCCAL_APPLIED ? "EEPROM" : "8 MHz calibration missing; run 'osccal' target");
+    LOG("[rom] sum=%04X stored=%04X %s\r\n", g_romsum.current, g_romsum.stored,
+        g_rom_ok ? "OK" : "MISMATCH (flash dds_fw_csReal.bin)");
     (void)cal_res;
     (void)cal;
 

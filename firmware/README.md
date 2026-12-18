@@ -260,6 +260,7 @@ cmake --build --preset avr-debug --target fuses_read
    ```
    DDS 48-52 MHz, fw 1.0.1+<git>
    [boot] MCUCSR=0x.. OSCCAL=0x.. (EEPROM)
+   [rom] sum=.... stored=.... OK
    [dds] 1508PL8T ready (DEVID ok)
    [app] N=... f=... Hz FTW=0x... profile=1
    ```
@@ -288,6 +289,12 @@ cmake --build --preset avr-debug --target fuses_read
 - `Release` — для изделия: без лога, `-Os`, WDT 1 с, OCDEN = 1. Перед выпуском:
   `FW: Write fuses (Release)` → `FW: Flash (Release)`.
 - Версия прошивки (`project(VERSION …)` + `git describe`) печатается в первой строке лога.
+- **КС ПЗУ** (с 1.1.1), как `ROMTest()` в PriborTL7: при старте `src/core/romsum.c` складывает
+  16-битные слова flash (старший байт первым) с `0x00000` по `0x1FFFD` и сравнивает с эталоном
+  в последнем слове `0x1FFFE`. Эталон пишет DDS Studio после сборки (в `dds_fw.hex` и
+  `dds_fw_csReal.bin`, см. [studio/START.md](../studio/START.md)). Результат — строка лога
+  `[rom] sum=… stored=… OK|MISMATCH` и `g_rom_ok`; ошибка КС прибор не останавливает.
+  Прошивка, собранная без студии (только CMake), эталона не имеет — будет `MISMATCH`.
 
 ---
 
