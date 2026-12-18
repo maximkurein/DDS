@@ -908,7 +908,11 @@ fn result_panel(
                 ui.label(RichText::new("Code Master").strong().size(12.0));
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Студия собирает dds_fw.hex, прошиваете его в Code Master как обычно. Файл можно сразу копировать в папку (флешка, общая папка с Windows-машиной).")
+                        RichText::new(if cfg!(windows) {
+                            "Студия собирает dds_fw.hex, прошиваете его в Code Master как обычно. Кнопка ниже запускает Code Master вашей командой из настроек."
+                        } else {
+                            "Code Master работает только на Windows. Студия собирает dds_fw.hex с CRC и копирует его в папку из настроек (флешка или общая папка с Windows-машиной); прошиваете оттуда в Code Master."
+                        })
                             .size(11.5)
                             .color(p.muted),
                     )
@@ -933,13 +937,14 @@ fn result_panel(
                             Err(e) => (Tone::Err, format!("{}: {e}", dst.display())),
                         });
                     }
-                    if ui
-                        .add_enabled(
-                            hex_t.is_some() && !st.cm_cmd.trim().is_empty(),
-                            w::small(p, "Запустить Code Master", w::Btn::Subtle),
-                        )
-                        .on_hover_text("Своя команда из настроек, {hex} заменяется путём к dds_fw.hex")
-                        .clicked()
+                    if cfg!(windows)
+                        && ui
+                            .add_enabled(
+                                hex_t.is_some() && !st.cm_cmd.trim().is_empty(),
+                                w::small(p, "Запустить Code Master", w::Btn::Subtle),
+                            )
+                            .on_hover_text("Своя команда из настроек, {hex} заменяется путём к dds_fw.hex")
+                            .clicked()
                     {
                         if let Err(e) = fw::run_codemaster(&st.cm_cmd, &hex) {
                             *toast = Some((Tone::Err, e));
@@ -1035,13 +1040,16 @@ fn result_panel(
             w::toggle(ui, p, &mut st.crc);
             ui.label(RichText::new("CRC-32 в конец dds_fw.hex после сборки").size(12.0).color(p.fg2));
         });
-        ui.add_space(6.0);
-        ui.label(RichText::new("Команда Code Master ({hex} — путь к файлу)").size(11.5).color(p.muted));
-        ui.add(
-            egui::TextEdit::singleline(&mut st.cm_cmd)
-                .hint_text(r#""C:\Program Files\Phyton\CodeMaster\cm.exe" {hex}"#)
-                .desired_width(f32::INFINITY),
-        );
+        // Code Master runs only on Windows
+        if cfg!(windows) {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Команда Code Master ({hex} — путь к файлу)").size(11.5).color(p.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut st.cm_cmd)
+                    .hint_text(r#""C:\Program Files\Phyton\CodeMaster\cm.exe" {hex}"#)
+                    .desired_width(f32::INFINITY),
+            );
+        }
         ui.add_space(6.0);
         ui.label(RichText::new("Папка для копии dds_fw.hex после сборки").size(11.5).color(p.muted));
         ui.horizontal(|ui| {
