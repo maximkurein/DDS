@@ -1086,7 +1086,7 @@ fn result_panel(
         // Code Master runs only on Windows
         if cfg!(windows) {
             ui.add_space(6.0);
-            ui.label(RichText::new("Проект Code Master").size(11.5).color(p.muted));
+            ui.label(RichText::new("Рабочая область Code Master (.iww)").size(11.5).color(p.muted));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut st.cm_project)
@@ -1094,7 +1094,10 @@ fn result_panel(
                         .desired_width(ui.available_width() - 40.0),
                 );
                 if ui.add(w::small(p, "…", w::Btn::Subtle)).clicked() {
-                    if let Some(f) = rfd::FileDialog::new().set_title("Файл проекта Code Master").pick_file()
+                    if let Some(f) = rfd::FileDialog::new()
+                        .set_title("Рабочая область Code Master (.iww)")
+                        .add_filter("Code Master", &["iww", "ipp"])
+                        .pick_file()
                     {
                         st.cm_project = f.to_string_lossy().into_owned();
                     }

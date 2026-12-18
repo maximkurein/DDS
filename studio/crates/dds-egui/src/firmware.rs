@@ -537,10 +537,11 @@ pub fn reveal(p: &Path) -> Result<(), String> {
     r.map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// A shortcut name that means Code Master: «Code Master», «CodeMaster-AVR», «code_master»…
+/// A shortcut name that means Code Master: «CodeMaster-96», «Code Master», «CM-96»…
+/// (the installed one is CodeMaster-96 1.32.00, `CM-96.exe`).
 pub fn is_codemaster_name(name: &str) -> bool {
     let n: String = name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-    n.contains("codemaster")
+    n.contains("codemaster") || (n.starts_with("cm") && n[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
 /// The desktops a Windows shortcut can be on: the user's, the OneDrive one, the public one.
@@ -703,7 +704,9 @@ mod tests {
     #[test]
     fn finds_codemaster_shortcut() {
         assert!(is_codemaster_name("Code Master"));
-        assert!(is_codemaster_name("CodeMaster-AVR 3.1"));
+        assert!(is_codemaster_name("CodeMaster-96"));
+        assert!(is_codemaster_name("CM-96"));
+        assert!(!is_codemaster_name("Cmake"));
         assert!(!is_codemaster_name("Atmel Studio"));
         let base = std::env::temp_dir().join(format!("dds-cm-{}", std::process::id()));
         let (a, b) = (base.join("user"), base.join("public"));
