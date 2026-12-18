@@ -7,6 +7,8 @@ mod app;
 mod canvas;
 mod content;
 mod eco;
+mod editor;
+mod firmware;
 mod fmt;
 mod plot;
 mod shots;

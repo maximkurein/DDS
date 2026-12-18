@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum View {
     Overview,
+    Code,
     Board,
     Registers,
     Freq,
@@ -40,9 +41,11 @@ pub enum View {
 }
 
 /// Views in sidebar order (⌘/Ctrl + 1…9 for the first nine): (view, icon, label, hint, group).
-/// Same order and texts as `src/components/Sidebar.tsx`.
-pub const NAV: [(View, &str, &str, &str, &str); 12] = [
+/// Same order and texts as `src/components/Sidebar.tsx`, plus «Правка кода»
+/// (desktop only: the web UI cannot run compilers or a programmer).
+pub const NAV: [(View, &str, &str, &str, &str); 13] = [
     (View::Overview, "🔲", "Обзор", "Блок-схема кристалла", "Устройство"),
+    (View::Code, "✎", "Правка кода", "Прошивка D2: собрать и прошить", "Устройство"),
     (View::Board, "📟", "Плата", "Разъёмы, переключатели, тракт", "Устройство"),
     (View::Registers, "🔢", "Регистры", "Биты, запись, чтение", "Устройство"),
     (View::Freq, "📻", "Частота", "FTW, DIP-код, уровень", "Синтез"),
@@ -189,6 +192,7 @@ pub struct ViewState {
     pub learn: usize,
     pub eco: crate::eco::EcoState,
     pub console: ConsoleState,
+    pub code: views::code::CodeState,
 }
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -283,7 +287,7 @@ impl App {
                 usb: None,
                 acts: RefCell::new(vec![]),
             },
-            vs: ViewState { hardware, ..Default::default() },
+            vs: ViewState { hardware, code: views::code::CodeState::load(get("fw")), ..Default::default() },
             toasts: vec![],
             busy_since: None,
             t0: Instant::now(),
@@ -429,6 +433,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sh.time = self.t0.elapsed().as_secs_f64();
         self.refresh(ctx);
+        if let Some((t, m)) = self.vs.code.poll(ctx) {
+            self.toast(t, m);
+        }
         self.shortcuts(ctx);
         if let Some(step) = self.shots.as_ref().and_then(|s| s.current()) {
             self.sh.view = step.view;
@@ -436,6 +443,9 @@ impl eframe::App for App {
             self.vs.modulation.keying = step.variant == 1 && step.view == View::Mod;
             if step.view == View::Eco {
                 self.vs.eco.page = step.variant as usize;
+            }
+            if step.view == View::Code {
+                self.vs.code.demo();
             }
             if step.view == View::Overview {
                 self.sh.block = (step.variant == 1).then_some("acc1");
@@ -461,10 +471,16 @@ impl eframe::App for App {
                 bottom: 18,
             }))
             .show(ctx, |ui| {
+                if sh.view == View::Code {
+                    // the code view lays out its own scrolling panes to the window height
+                    views::code::show(ui, sh, &mut vs.code);
+                    return;
+                }
                 egui::ScrollArea::vertical().id_salt(("view", sh.view)).auto_shrink(false).show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(1600.0));
                     match sh.view {
                         View::Overview => views::overview::show(ui, sh),
+                        View::Code => {}
                         View::Board => views::board::show(ui, sh, &mut vs.board),
                         View::Registers => views::registers::show(ui, sh, &mut vs.registers),
                         View::Freq => views::freq::show(ui, sh, &mut vs.freq),
@@ -504,6 +520,7 @@ impl eframe::App for App {
         }
         storage.set_string("theme", if self.sh.pal.dark { "dark".into() } else { "light".into() });
         storage.set_string("console", if self.sh.console_open { "1".into() } else { "0".into() });
+        storage.set_string("fw", self.vs.code.to_json());
     }
 }
 
@@ -940,7 +957,8 @@ mod tests {
         let mut icons: Vec<&str> = NAV.iter().map(|n| n.1).collect();
         icons.extend([
             "☀", "🌙", "🖥", "⟲", "➤", "✔", "⚠", "ℹ", "✕", "🗑", "🔍", "⊗", "🛡", "🎯", "➜", "⌖", "▶", "■", "⏸", "💾",
-            "🔀", "▦", "⚡", "↶", "🔗", "⟳", "🖴", "🖧", "⬆", "⬇", "📖", "•", "🔧", "📻",
+            "🔀", "▦", "⚡", "✎", "📁", "💾", "↗", "●", "▾", "▸", "✖", "↶", "🔗", "⟳", "🖴", "🖧", "⬆", "⬇", "📖", "•",
+            "🔧", "📻",
         ]);
         let missing: Vec<&str> = icons.into_iter().filter(|s| !ctx.fonts_mut(|f| f.has_glyphs(&font, s))).collect();
         assert!(missing.is_empty(), "no glyph for {:?}", missing);

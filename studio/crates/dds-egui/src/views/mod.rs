@@ -3,6 +3,7 @@
 
 pub mod board;
 pub mod chain;
+pub mod code;
 pub mod freq;
 pub mod hardware;
 pub mod hop;

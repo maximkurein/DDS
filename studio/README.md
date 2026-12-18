@@ -1,4 +1,4 @@
-# DDS Studio v0.3.1
+# DDS Studio v0.4.0
 
 <p align="center">
   <img src="docs/images/banner.svg" alt="DDS Studio — лаборатория 1508ПЛ8Т и платы DDS 48–52 МГц" width="100%">
