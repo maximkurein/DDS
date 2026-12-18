@@ -11,7 +11,7 @@
 |---|---|---|
 | Rust (для сборки студии) | `curl https://sh.rustup.rs -sSf \| sh` | `winget install Rustlang.Rustup` + VS Build Tools (C++) |
 | CMake и Ninja | `brew install cmake ninja` | `winget install Kitware.CMake Ninja-build.Ninja` |
-| avr-gcc | `brew tap osx-cross/avr`, затем `brew install osx-cross/avr/avr-gcc@14` | Microchip AVR 8-bit Toolchain; путь — в `AVR_TOOLCHAIN_DIR` |
+| avr-gcc | `brew tap osx-cross/avr`, затем `brew install osx-cross/avr/avr-gcc@14` (keg-only: студия сама найдёт `/opt/homebrew/opt/avr-gcc@14/bin`; для терминала добавьте его в PATH) | Microchip AVR 8-bit Toolchain; путь — в `AVR_TOOLCHAIN_DIR` |
 | avrdude 7.1+ (только путь Atmel-ICE) | `brew install avrdude` | `winget install avrdudes.avrdude` |
 
 Если Homebrew отказывается ставить avr-gcc со словами «untrusted tap», tap `osx-cross/avr`
@@ -76,6 +76,20 @@ cargo run --release -p dds-egui        # из папки studio
 
 **Безопасность:** Atmel-ICE на X3 (JTAG) плату не питает — подайте собственное питание платы.
 D2 работает от 5 В; USB-UART для X1 — 5-вольтовый, его VCC не подключать.
+
+### CRC-32 в конце прошивки
+
+После каждой сборки студия дописывает в конец `dds_fw.hex` контрольную сумму (выключается
+в «Настройках»). Справа видно «✔ CRC-32 0x…». Правило:
+
+- образ — байты flash от адреса 0 до последнего байта .hex, пропуски = `0xFF`,
+  длина дополняется `0xFF` до чётной (слово AVR);
+- CRC-32 как в zip: полином `0xEDB88320` (отражённый), начальное `0xFFFFFFFF`, итоговый XOR `0xFFFFFFFF`;
+- 4 байта CRC (младший первым) записываются сразу после образа.
+
+Прошивка может проверить себя: посчитать CRC flash `[0, конец)` и сравнить с 4 байтами по адресу
+«конец». «CRC в другой .hex…» дописывает такую же сумму в любой .hex, например собранный в Code Master:
+рядом появится `<имя>_crc.hex`, исходный файл не меняется.
 
 ## 5. Тесты без платы
 

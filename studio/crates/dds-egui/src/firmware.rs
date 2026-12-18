@@ -109,9 +109,25 @@ pub fn tool_path() -> std::ffi::OsString {
     let mut dirs: Vec<PathBuf> =
         std::env::var_os("PATH").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
     if !cfg!(windows) {
-        for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            if !dirs.iter().any(|x| x == Path::new(d)) {
-                dirs.push(d.into());
+        let mut extra: Vec<PathBuf> = vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()];
+        // Homebrew's avr-gcc@N is keg-only: its bin is not linked into the prefix
+        for prefix in ["/opt/homebrew/opt", "/usr/local/opt"] {
+            if let Ok(rd) = std::fs::read_dir(prefix) {
+                let mut kegs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("avr-gcc")))
+                    .map(|p| p.join("bin"))
+                    .filter(|p| p.join("avr-gcc").is_file())
+                    .collect();
+                kegs.sort();
+                kegs.reverse(); // newest version first
+                extra.extend(kegs);
+            }
+        }
+        for d in extra {
+            if !dirs.contains(&d) {
+                dirs.push(d);
             }
         }
     }
@@ -173,7 +189,10 @@ fn configured(root: &Path, p: Preset) -> bool {
 }
 
 /// The steps of a job. Configure runs only when the build folder is new.
-pub fn steps(root: &Path, kind: JobKind, p: Preset) -> Vec<Step> {
+/// Internal step: append the CRC-32 trailer to the built .hex (see `hexcrc`).
+pub const CRC_STEP: &str = "@crc";
+
+pub fn steps(root: &Path, kind: JobKind, p: Preset, crc: bool) -> Vec<Step> {
     let n = p.name();
     let mut v = vec![];
     let configure = |v: &mut Vec<Step>| {
@@ -189,10 +208,16 @@ pub fn steps(root: &Path, kind: JobKind, p: Preset) -> Vec<Step> {
         JobKind::Build => {
             configure(&mut v);
             build(&mut v);
+            if crc {
+                v.push(step("CRC-32 в конец dds_fw.hex", CRC_STEP, &[]));
+            }
         }
         JobKind::BuildFlash => {
             configure(&mut v);
             build(&mut v);
+            if crc {
+                v.push(step("CRC-32 в конец dds_fw.hex", CRC_STEP, &[]));
+            }
             target(&mut v, "Запись и сверка (avrdude, Atmel-ICE)", "flash");
         }
         JobKind::Verify => {
@@ -232,7 +257,7 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn start(root: PathBuf, kind: JobKind, preset: Preset, ctx: eframe::egui::Context) -> Job {
+    pub fn start(root: PathBuf, kind: JobKind, preset: Preset, crc: bool, ctx: eframe::egui::Context) -> Job {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let result = Arc::new(Mutex::new(None));
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -247,7 +272,7 @@ impl Job {
             cancel: cancel.clone(),
             finished: None,
         };
-        let all = steps(&root, kind, preset);
+        let all = steps(&root, kind, preset, crc);
         std::thread::spawn(move || {
             let push = |s: String| {
                 lines.lock().unwrap().push(s);
@@ -259,8 +284,19 @@ impl Job {
                     out = Err("остановлено".into());
                     break;
                 }
-                push(format!("▶ {}: {} {}", s.title, s.prog, s.args.join(" ")));
-                match run_step(&root, s, &lines, &child, &ctx) {
+                if s.prog == CRC_STEP {
+                    push(format!("▶ {}", s.title));
+                } else {
+                    push(format!("▶ {}: {} {}", s.title, s.prog, s.args.join(" ")));
+                }
+                let r = if s.prog == CRC_STEP {
+                    crate::hexcrc::append_file(&hex_path(&root, preset)).map(|c| {
+                        push(format!("CRC-32 0x{:08X} за {} байт образа, записан в конец dds_fw.hex", c.crc, c.size));
+                    })
+                } else {
+                    run_step(&root, s, &lines, &child, &ctx)
+                };
+                match r {
                     Ok(()) => {}
                     Err(e) => {
                         out = Err(if *cancel.lock().unwrap() {
@@ -507,15 +543,17 @@ mod tests {
     #[test]
     fn steps_use_presets_and_targets() {
         let root = Path::new("/nonexistent-fw");
-        let s = steps(root, JobKind::BuildFlash, Preset::Release);
+        let s = steps(root, JobKind::BuildFlash, Preset::Release, true);
         assert_eq!(s[0].args, ["--preset", "avr-release"]);
         assert_eq!(s[1].args, ["--build", "--preset", "avr-release"]);
-        assert_eq!(s[2].args, ["--build", "--preset", "avr-release", "--target", "flash"]);
-        assert_eq!(steps(root, JobKind::Probe, Preset::Debug).last().unwrap().args.last().unwrap(), "probe");
-        assert_eq!(steps(root, JobKind::Tests, Preset::Debug).last().unwrap().prog, "ctest");
+        assert_eq!(s[2].prog, CRC_STEP, "CRC goes into the .hex before it is flashed");
+        assert_eq!(s[3].args, ["--build", "--preset", "avr-release", "--target", "flash"]);
+        assert!(steps(root, JobKind::Build, Preset::Debug, false).iter().all(|s| s.prog != CRC_STEP));
+        assert_eq!(steps(root, JobKind::Probe, Preset::Debug, true).last().unwrap().args.last().unwrap(), "probe");
+        assert_eq!(steps(root, JobKind::Tests, Preset::Debug, true).last().unwrap().prog, "ctest");
         // fuses are never written from the studio
         for k in [JobKind::Build, JobKind::BuildFlash, JobKind::Verify, JobKind::Probe, JobKind::Backup] {
-            assert!(steps(root, k, Preset::Debug).iter().all(|s| !s.args.iter().any(|a| a.contains("fuse"))));
+            assert!(steps(root, k, Preset::Debug, true).iter().all(|s| !s.args.iter().any(|a| a.contains("fuse"))));
         }
     }
 
@@ -556,7 +594,7 @@ mod tests {
         if !have_tool("cmake") || !have_tool("ninja") {
             return;
         }
-        let job = Job::start(root, JobKind::Tests, Preset::Debug, eframe::egui::Context::default());
+        let job = Job::start(root, JobKind::Tests, Preset::Debug, false, eframe::egui::Context::default());
         let t0 = Instant::now();
         while job.running() && t0.elapsed().as_secs() < 240 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -564,5 +602,24 @@ mod tests {
         let text = job.text().join("\n");
         assert_eq!(job.outcome(), Some(Ok(())), "{text}");
         assert!(text.contains("tests passed"), "{text}");
+    }
+
+    /// Real avr-gcc build with the CRC step (skipped without avr-gcc).
+    #[test]
+    fn job_builds_hex_with_crc() {
+        let Some(root) = default_root() else { return };
+        if !have_tool("cmake") || !have_tool("avr-gcc") {
+            return;
+        }
+        let job = Job::start(root.clone(), JobKind::Build, Preset::Debug, true, eframe::egui::Context::default());
+        let t0 = Instant::now();
+        while job.running() && t0.elapsed().as_secs() < 300 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let text = job.text().join("\n");
+        assert_eq!(job.outcome(), Some(Ok(())), "{text}");
+        assert!(!memory_usage(&job.text()).is_empty() || text.contains("no work to do"), "{text}");
+        let hex = std::fs::read_to_string(hex_path(&root, Preset::Debug)).unwrap();
+        assert!(crate::hexcrc::check(&hex).unwrap().has_trailer, "{text}");
     }
 }

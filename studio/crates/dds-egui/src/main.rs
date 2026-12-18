@@ -10,6 +10,7 @@ mod eco;
 mod editor;
 mod firmware;
 mod fmt;
+mod hexcrc;
 mod plot;
 mod shots;
 mod theme;

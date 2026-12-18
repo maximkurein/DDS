@@ -29,6 +29,10 @@ pub struct CodeState {
     /// Folder the built .hex is copied to after a good build (Code Master route).
     pub export_dir: String,
     pub autobuild: bool,
+    /// Append CRC-32 to the end of dds_fw.hex after every build.
+    pub crc: bool,
+    /// (hex path, its mtime) → what its end holds.
+    crc_seen: Option<(PathBuf, Option<SystemTime>, Result<crate::hexcrc::Check, String>)>,
     files: Vec<PathBuf>,
     filter: String,
     open: Option<PathBuf>,
@@ -56,6 +60,8 @@ impl Default for CodeState {
             cm_cmd: String::new(),
             export_dir: String::new(),
             autobuild: false,
+            crc: true,
+            crc_seen: None,
             files: vec![],
             filter: String::new(),
             open: None,
@@ -90,6 +96,7 @@ impl CodeState {
         st.cm_cmd = get("cm_cmd");
         st.export_dir = get("export_dir");
         st.autobuild = v["autobuild"].as_bool().unwrap_or(false);
+        st.crc = v["crc"].as_bool().unwrap_or(true);
         st
     }
 
@@ -103,6 +110,7 @@ impl CodeState {
             "cm_cmd": self.cm_cmd,
             "export_dir": self.export_dir,
             "autobuild": self.autobuild,
+            "crc": self.crc,
         })
         .to_string()
     }
@@ -131,7 +139,7 @@ impl CodeState {
         if self.busy() {
             return Some((Tone::Info, "Дождитесь окончания текущей задачи".into()));
         }
-        self.job = Some(Job::start(root, kind, self.preset, ctx.clone()));
+        self.job = Some(Job::start(root, kind, self.preset, self.crc, ctx.clone()));
         self.pending_build = false;
         None
     }
@@ -441,6 +449,28 @@ fn do_save(st: &mut CodeState) -> Option<(Tone, String)> {
             }
             let name = st.open.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
             Some((Tone::Ok, format!("Сохранено: {}", name.unwrap_or_default())))
+        }
+    }
+}
+
+/// `<name>.hex` → `<name>_crc.hex` with the CRC-32 trailer (the source is left as it is).
+fn crc_copy(src: &Path) -> (Tone, String) {
+    let text = match std::fs::read_to_string(src) {
+        Ok(t) => t,
+        Err(e) => return (Tone::Err, format!("{}: {e}", src.display())),
+    };
+    match crate::hexcrc::append(&text) {
+        Err(e) => (Tone::Err, format!("{}: {e}", src.display())),
+        Ok((new, c)) if new == text => {
+            (Tone::Info, format!("CRC-32 0x{:08X} уже есть в конце {}", c.crc, src.display()))
+        }
+        Ok((new, c)) => {
+            let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let dst = src.with_file_name(format!("{stem}_crc.hex"));
+            match std::fs::write(&dst, new) {
+                Ok(()) => (Tone::Ok, format!("CRC-32 0x{:08X} → {}", c.crc, dst.display())),
+                Err(e) => (Tone::Err, format!("{}: {e}", dst.display())),
+            }
         }
     }
 }
@@ -813,6 +843,33 @@ fn result_panel(
                     format!("{} ч назад", age / 3600)
                 };
                 ui.label(RichText::new(format!("dds_fw.hex · {} · {ago}", st.preset.name())).monospace().size(12.0));
+                let fresh = st.crc_seen.as_ref().is_some_and(|c| c.0 == hex && c.1 == hex_t);
+                if !fresh {
+                    let c =
+                        std::fs::read_to_string(&hex).map_err(|e| e.to_string()).and_then(|t| crate::hexcrc::check(&t));
+                    st.crc_seen = Some((hex.clone(), hex_t, c));
+                }
+                match st.crc_seen.as_ref().map(|c| &c.2) {
+                    Some(Ok(c)) if c.has_trailer => {
+                        ui.label(
+                            RichText::new(format!("✔ CRC-32 0x{:08X} в конце ({} Б образа)", c.crc, c.size))
+                                .size(12.0)
+                                .color(p.ok),
+                        )
+                        .on_hover_text(
+                            "CRC-32 (как в zip) всех байт flash от 0 до конца образа, 4 байта little-endian сразу после образа",
+                        );
+                    }
+                    Some(Ok(c)) => {
+                        ui.label(
+                            RichText::new(format!("CRC в конце нет (был бы 0x{:08X})", c.crc)).size(12.0).color(p.warn),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("CRC: {e}")).size(12.0).color(p.err));
+                    }
+                    None => {}
+                }
                 let newer = fw::newest_source(root, &st.files).zip(elf_t).is_some_and(|(s, e)| s > e);
                 if newer || st.dirty() {
                     w::badge(ui, p, "исходники новее прошивки", p.warn);
@@ -927,6 +984,15 @@ fn result_panel(
         }
         ui.add_space(6.0);
         if ui
+            .add(w::small(p, "CRC в другой .hex…", w::Btn::Subtle))
+            .on_hover_text("Например, .hex из Code Master: рядом появится <имя>_crc.hex с CRC-32 в конце")
+            .clicked()
+        {
+            if let Some(src) = rfd::FileDialog::new().add_filter("Intel HEX", &["hex", "ihx"]).pick_file() {
+                *toast = Some(crc_copy(&src));
+            }
+        }
+        if ui
             .add_enabled(!busy, w::small(p, "Тесты на ПК", w::Btn::Ghost))
             .on_hover_text("cmake host-tests + ctest: логика прошивки без платы")
             .clicked()
@@ -964,6 +1030,11 @@ fn result_panel(
                     .desired_width(f32::INFINITY),
             );
         }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            w::toggle(ui, p, &mut st.crc);
+            ui.label(RichText::new("CRC-32 в конец dds_fw.hex после сборки").size(12.0).color(p.fg2));
+        });
         ui.add_space(6.0);
         ui.label(RichText::new("Команда Code Master ({hex} — путь к файлу)").size(11.5).color(p.muted));
         ui.add(

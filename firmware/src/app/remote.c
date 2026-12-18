@@ -4,6 +4,7 @@
  */
 #include "remote.h"
 
+#include <avr/pgmspace.h>
 #include <stdbool.h>
 #include <string.h>
 #include <util/delay.h>
