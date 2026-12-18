@@ -18,21 +18,26 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+/// (hex path, its mtime) → (sum, stored word, stored == sum).
+type CsSeen = (PathBuf, Option<SystemTime>, Result<(u16, u16, bool), String>);
+
 pub struct CodeState {
     pub root: Option<PathBuf>,
     pub preset: Preset,
     pub route: Route,
     pub editor: EditorKind,
     pub editor_cmd: String,
-    /// Code Master command line, `{hex}` = the built file.
-    pub cm_cmd: String,
+    /// Code Master project file, opened with the desktop shortcut (Windows).
+    pub cm_project: String,
     /// Folder the built .hex is copied to after a good build (Code Master route).
     pub export_dir: String,
     pub autobuild: bool,
-    /// Append CRC-32 to the end of dds_fw.hex after every build.
-    pub crc: bool,
+    /// ROM checksum (TL7 scheme) into dds_fw.hex and dds_fw_csReal.bin after every build.
+    pub cs: bool,
+    /// Rare case: a fixed checksum (`dds_fw_cs.bin`), hex text; empty = none.
+    pub cs_target: String,
     /// (hex path, its mtime) → what its end holds.
-    crc_seen: Option<(PathBuf, Option<SystemTime>, Result<crate::hexcrc::Check, String>)>,
+    cs_seen: Option<CsSeen>,
     files: Vec<PathBuf>,
     filter: String,
     open: Option<PathBuf>,
@@ -57,11 +62,12 @@ impl Default for CodeState {
             route: Route::CodeMaster,
             editor: EditorKind::Auto,
             editor_cmd: String::new(),
-            cm_cmd: String::new(),
+            cm_project: String::new(),
             export_dir: String::new(),
             autobuild: false,
-            crc: true,
-            crc_seen: None,
+            cs: true,
+            cs_target: String::new(),
+            cs_seen: None,
             files: vec![],
             filter: String::new(),
             open: None,
@@ -93,10 +99,11 @@ impl CodeState {
         st.route = Route::from_id(&get("route"));
         st.editor = EditorKind::from_id(&get("editor"));
         st.editor_cmd = get("editor_cmd");
-        st.cm_cmd = get("cm_cmd");
+        st.cm_project = get("cm_project");
         st.export_dir = get("export_dir");
         st.autobuild = v["autobuild"].as_bool().unwrap_or(false);
-        st.crc = v["crc"].as_bool().unwrap_or(true);
+        st.cs = v["cs"].as_bool().unwrap_or(true);
+        st.cs_target = get("cs_target");
         st
     }
 
@@ -107,10 +114,11 @@ impl CodeState {
             "route": self.route.id(),
             "editor": self.editor.id(),
             "editor_cmd": self.editor_cmd,
-            "cm_cmd": self.cm_cmd,
+            "cm_project": self.cm_project,
             "export_dir": self.export_dir,
             "autobuild": self.autobuild,
-            "crc": self.crc,
+            "cs": self.cs,
+            "cs_target": self.cs_target,
         })
         .to_string()
     }
@@ -122,6 +130,11 @@ impl CodeState {
                 let _ = self.open_file(r.join("src/main.c"), Some(1));
             }
         }
+    }
+
+    /// The fixed checksum for `dds_fw_cs.bin`, if one is set.
+    fn target(&self) -> Option<u16> {
+        u16::from_str_radix(self.cs_target.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
     }
 
     fn dirty(&self) -> bool {
@@ -139,7 +152,7 @@ impl CodeState {
         if self.busy() {
             return Some((Tone::Info, "Дождитесь окончания текущей задачи".into()));
         }
-        self.job = Some(Job::start(root, kind, self.preset, self.crc, ctx.clone()));
+        self.job = Some(Job::start(root, kind, self.preset, self.cs, self.target(), ctx.clone()));
         self.pending_build = false;
         None
     }
@@ -230,10 +243,9 @@ impl CodeState {
         let hex = fw::hex_path(&root, self.preset);
         match kind {
             JobKind::Build if self.route == Route::CodeMaster && !self.export_dir.trim().is_empty() => {
-                let dst = Path::new(self.export_dir.trim()).join("dds_fw.hex");
-                match std::fs::copy(&hex, &dst) {
-                    Ok(_) => format!("Собрано, dds_fw.hex скопирован в {}", dst.display()),
-                    Err(e) => format!("Собрано, но копия в {} не удалась: {e}", dst.display()),
+                match export(&hex, self.export_dir.trim()) {
+                    Ok(names) => format!("Собрано, в {} скопированы {}", self.export_dir.trim(), names.join(", ")),
+                    Err(e) => format!("Собрано, но копия не удалась: {e}"),
                 }
             }
             JobKind::Build => format!("Собрано: {}", hex.display()),
@@ -453,26 +465,64 @@ fn do_save(st: &mut CodeState) -> Option<(Tone, String)> {
     }
 }
 
-/// `<name>.hex` → `<name>_crc.hex` with the CRC-32 trailer (the source is left as it is).
-fn crc_copy(src: &Path) -> (Tone, String) {
-    let text = match std::fs::read_to_string(src) {
-        Ok(t) => t,
-        Err(e) => return (Tone::Err, format!("{}: {e}", src.display())),
-    };
-    match crate::hexcrc::append(&text) {
-        Err(e) => (Tone::Err, format!("{}: {e}", src.display())),
-        Ok((new, c)) if new == text => {
-            (Tone::Info, format!("CRC-32 0x{:08X} уже есть в конце {}", c.crc, src.display()))
+/// Windows: the desktop shortcut found (or not) and «Открыть проект в Code Master».
+fn codemaster_row(ui: &mut egui::Ui, p: &Pal, st: &mut CodeState, toast: &mut Option<(Tone, String)>) {
+    let lnk = fw::find_codemaster();
+    match &lnk {
+        Some(l) => {
+            let name = l.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.label(RichText::new(format!("Ярлык: {name}")).size(11.5).color(p.muted))
+                .on_hover_text(l.to_string_lossy());
         }
-        Ok((new, c)) => {
-            let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let dst = src.with_file_name(format!("{stem}_crc.hex"));
-            match std::fs::write(&dst, new) {
-                Ok(()) => (Tone::Ok, format!("CRC-32 0x{:08X} → {}", c.crc, dst.display())),
-                Err(e) => (Tone::Err, format!("{}: {e}", dst.display())),
-            }
+        None => {
+            ui.label(RichText::new("Ярлык Code Master на рабочем столе не найден").size(11.5).color(p.warn));
         }
     }
+    let project = Some(st.cm_project.trim()).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let tip = match &project {
+        Some(p) => format!("Запустить ярлык с проектом {}", p.display()),
+        None => "Проект не выбран (настройки ниже): откроется Code Master без проекта".into(),
+    };
+    if ui
+        .add_enabled(lnk.is_some(), w::small(p, "Открыть проект в Code Master", w::Btn::Subtle))
+        .on_hover_text(tip)
+        .clicked()
+    {
+        if let Some(l) = &lnk {
+            *toast = Some(match fw::open_codemaster(l, project.as_deref()) {
+                Ok(()) => (Tone::Info, "Code Master запускается".into()),
+                Err(e) => (Tone::Err, e),
+            });
+        }
+    }
+}
+
+/// Any .hex (e.g. from Code Master) → `<name>.bin`, `<name>_csReal.bin` (and `_cs.bin`) next to it;
+/// the .hex itself is left as it is.
+fn cs_files(src: &Path, target: Option<u16>) -> (Tone, String) {
+    match crate::romsum::convert(src, target, false) {
+        Err(e) => (Tone::Err, format!("{}: {e}", src.display())),
+        Ok(w) => {
+            let names: Vec<String> =
+                w.files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+            (Tone::Ok, format!("КС {:04X} → {}", w.sum, names.join(", ")))
+        }
+    }
+}
+
+/// Copy dds_fw.hex and the .bin files with the checksum that exist into `dir`.
+fn export(hex: &Path, dir: &str) -> Result<Vec<String>, String> {
+    let mut names = vec![];
+    for f in [hex.to_path_buf(), hex.with_file_name("dds_fw_csReal.bin"), hex.with_file_name("dds_fw_cs.bin")] {
+        if !f.is_file() {
+            continue;
+        }
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dst = Path::new(dir).join(&name);
+        std::fs::copy(&f, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        names.push(name);
+    }
+    Ok(names)
 }
 
 fn pick_root(st: &mut CodeState, toast: &mut Option<(Tone, String)>) {
@@ -843,30 +893,27 @@ fn result_panel(
                     format!("{} ч назад", age / 3600)
                 };
                 ui.label(RichText::new(format!("dds_fw.hex · {} · {ago}", st.preset.name())).monospace().size(12.0));
-                let fresh = st.crc_seen.as_ref().is_some_and(|c| c.0 == hex && c.1 == hex_t);
+                let fresh = st.cs_seen.as_ref().is_some_and(|c| c.0 == hex && c.1 == hex_t);
                 if !fresh {
-                    let c =
-                        std::fs::read_to_string(&hex).map_err(|e| e.to_string()).and_then(|t| crate::hexcrc::check(&t));
-                    st.crc_seen = Some((hex.clone(), hex_t, c));
+                    let c = std::fs::read_to_string(&hex)
+                        .map_err(|e| e.to_string())
+                        .and_then(|t| crate::romsum::parse(&t))
+                        .map(|im| (im.sum(), im.stored(), im.ok()));
+                    st.cs_seen = Some((hex.clone(), hex_t, c));
                 }
-                match st.crc_seen.as_ref().map(|c| &c.2) {
-                    Some(Ok(c)) if c.has_trailer => {
-                        ui.label(
-                            RichText::new(format!("✔ CRC-32 0x{:08X} в конце ({} Б образа)", c.crc, c.size))
-                                .size(12.0)
-                                .color(p.ok),
-                        )
-                        .on_hover_text(
-                            "CRC-32 (как в zip) всех байт flash от 0 до конца образа, 4 байта little-endian сразу после образа",
-                        );
+                match st.cs_seen.as_ref().map(|c| &c.2) {
+                    Some(Ok((sum, _, true))) => {
+                        ui.label(RichText::new(format!("✔ КС {sum:04X} в конце ПЗУ (0x1FFFE)")).size(12.0).color(p.ok))
+                            .on_hover_text(
+                                "Как в PriborTL7: сумма 16-битных слов (старший байт первым) с 0x00000 по 0x1FFFD, \
+                                 пустое = FF, записана в последнее слово flash. Обычно прошивают dds_fw_csReal.bin.",
+                            );
                     }
-                    Some(Ok(c)) => {
-                        ui.label(
-                            RichText::new(format!("CRC в конце нет (был бы 0x{:08X})", c.crc)).size(12.0).color(p.warn),
-                        );
+                    Some(Ok((sum, _, false))) => {
+                        ui.label(RichText::new(format!("КС в конце нет (сумма {sum:04X})")).size(12.0).color(p.warn));
                     }
                     Some(Err(e)) => {
-                        ui.label(RichText::new(format!("CRC: {e}")).size(12.0).color(p.err));
+                        ui.label(RichText::new(format!("КС: {e}")).size(12.0).color(p.err));
                     }
                     None => {}
                 }
@@ -909,9 +956,9 @@ fn result_panel(
                 ui.add(
                     egui::Label::new(
                         RichText::new(if cfg!(windows) {
-                            "Студия собирает dds_fw.hex, прошиваете его в Code Master как обычно. Кнопка ниже запускает Code Master вашей командой из настроек."
+                            "Студия собирает dds_fw.hex и dds_fw_csReal.bin с КС; «Открыть проект в Code Master» запускает его ярлыком с рабочего стола, прошиваете там как обычно."
                         } else {
-                            "Code Master работает только на Windows. Студия собирает dds_fw.hex с CRC и копирует его в папку из настроек (флешка или общая папка с Windows-машиной); прошиваете оттуда в Code Master."
+                            "Code Master работает только на Windows. Студия собирает dds_fw.hex и dds_fw_csReal.bin с КС и копирует их в папку из настроек (флешка или общая папка с Windows-машиной); прошиваете оттуда в Code Master."
                         })
                             .size(11.5)
                             .color(p.muted),
@@ -931,26 +978,15 @@ fn result_panel(
                         })
                         .clicked()
                     {
-                        let dst = Path::new(st.export_dir.trim()).join("dds_fw.hex");
-                        *toast = Some(match std::fs::copy(&hex, &dst) {
-                            Ok(_) => (Tone::Ok, format!("Скопировано: {}", dst.display())),
-                            Err(e) => (Tone::Err, format!("{}: {e}", dst.display())),
+                        *toast = Some(match export(&hex, st.export_dir.trim()) {
+                            Ok(names) => (Tone::Ok, format!("Скопировано: {}", names.join(", "))),
+                            Err(e) => (Tone::Err, e),
                         });
                     }
-                    if cfg!(windows)
-                        && ui
-                            .add_enabled(
-                                hex_t.is_some() && !st.cm_cmd.trim().is_empty(),
-                                w::small(p, "Запустить Code Master", w::Btn::Subtle),
-                            )
-                            .on_hover_text("Своя команда из настроек, {hex} заменяется путём к dds_fw.hex")
-                            .clicked()
-                    {
-                        if let Err(e) = fw::run_codemaster(&st.cm_cmd, &hex) {
-                            *toast = Some((Tone::Err, e));
-                        }
-                    }
                 });
+                if cfg!(windows) {
+                    codemaster_row(ui, p, st, toast);
+                }
             }
             Route::AtmelIce => {
                 ui.label(RichText::new("Atmel-ICE (avrdude)").strong().size(12.0));
@@ -989,12 +1025,12 @@ fn result_panel(
         }
         ui.add_space(6.0);
         if ui
-            .add(w::small(p, "CRC в другой .hex…", w::Btn::Subtle))
-            .on_hover_text("Например, .hex из Code Master: рядом появится <имя>_crc.hex с CRC-32 в конце")
+            .add(w::small(p, "КС для другого .hex…", w::Btn::Subtle))
+            .on_hover_text("Например, .hex из Code Master: рядом появятся <имя>.bin и <имя>_csReal.bin (и _cs.bin, если задана целевая КС)")
             .clicked()
         {
             if let Some(src) = rfd::FileDialog::new().add_filter("Intel HEX", &["hex", "ihx"]).pick_file() {
-                *toast = Some(crc_copy(&src));
+                *toast = Some(cs_files(&src, st.target()));
             }
         }
         if ui
@@ -1037,21 +1073,36 @@ fn result_panel(
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            w::toggle(ui, p, &mut st.crc);
-            ui.label(RichText::new("CRC-32 в конец dds_fw.hex после сборки").size(12.0).color(p.fg2));
+            w::toggle(ui, p, &mut st.cs);
+            ui.label(RichText::new("КС ПЗУ в конец прошивки после сборки").size(12.0).color(p.fg2));
         });
+        ui.label(RichText::new("Целевая КС для dds_fw_cs.bin — только в крайних случаях").size(11.5).color(p.muted));
+        ui.add(
+            egui::TextEdit::singleline(&mut st.cs_target).hint_text("пусто — не делать _cs.bin").desired_width(120.0),
+        );
+        if !st.cs_target.trim().is_empty() && st.target().is_none() {
+            ui.label(RichText::new("нужно 4 hex-цифры, например C494").size(11.0).color(p.err));
+        }
         // Code Master runs only on Windows
         if cfg!(windows) {
             ui.add_space(6.0);
-            ui.label(RichText::new("Команда Code Master ({hex} — путь к файлу)").size(11.5).color(p.muted));
-            ui.add(
-                egui::TextEdit::singleline(&mut st.cm_cmd)
-                    .hint_text(r#""C:\Program Files\Phyton\CodeMaster\cm.exe" {hex}"#)
-                    .desired_width(f32::INFINITY),
-            );
+            ui.label(RichText::new("Проект Code Master").size(11.5).color(p.muted));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.cm_project)
+                        .hint_text("не выбран — откроется Code Master без проекта")
+                        .desired_width(ui.available_width() - 40.0),
+                );
+                if ui.add(w::small(p, "…", w::Btn::Subtle)).clicked() {
+                    if let Some(f) = rfd::FileDialog::new().set_title("Файл проекта Code Master").pick_file()
+                    {
+                        st.cm_project = f.to_string_lossy().into_owned();
+                    }
+                }
+            });
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("Папка для копии dds_fw.hex после сборки").size(11.5).color(p.muted));
+        ui.label(RichText::new("Папка для копии dds_fw.hex и _csReal.bin после сборки").size(11.5).color(p.muted));
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut st.export_dir)
@@ -1096,7 +1147,7 @@ mod tests {
             preset: Preset::Release,
             route: Route::AtmelIce,
             editor: EditorKind::Zed,
-            cm_cmd: "cm {hex}".into(),
+            cm_project: r"C:\P\dds.prj".into(),
             autobuild: true,
             ..Default::default()
         };
@@ -1104,7 +1155,7 @@ mod tests {
         assert_eq!(back.preset, Preset::Release);
         assert_eq!(back.route, Route::AtmelIce);
         assert_eq!(back.editor, EditorKind::Zed);
-        assert_eq!(back.cm_cmd, "cm {hex}");
+        assert_eq!(back.cm_project, r"C:\P\dds.prj");
         assert!(back.autobuild);
     }
 

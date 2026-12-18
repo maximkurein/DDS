@@ -189,10 +189,10 @@ fn configured(root: &Path, p: Preset) -> bool {
 }
 
 /// The steps of a job. Configure runs only when the build folder is new.
-/// Internal step: append the CRC-32 trailer to the built .hex (see `hexcrc`).
-pub const CRC_STEP: &str = "@crc";
+/// Internal step: the ROM checksum into the built .hex and the .bin files (see `romsum`).
+pub const CS_STEP: &str = "@cs";
 
-pub fn steps(root: &Path, kind: JobKind, p: Preset, crc: bool) -> Vec<Step> {
+pub fn steps(root: &Path, kind: JobKind, p: Preset, cs: bool) -> Vec<Step> {
     let n = p.name();
     let mut v = vec![];
     let configure = |v: &mut Vec<Step>| {
@@ -208,15 +208,15 @@ pub fn steps(root: &Path, kind: JobKind, p: Preset, crc: bool) -> Vec<Step> {
         JobKind::Build => {
             configure(&mut v);
             build(&mut v);
-            if crc {
-                v.push(step("CRC-32 в конец dds_fw.hex", CRC_STEP, &[]));
+            if cs {
+                v.push(step("КС ПЗУ в конец dds_fw.hex и dds_fw_csReal.bin", CS_STEP, &[]));
             }
         }
         JobKind::BuildFlash => {
             configure(&mut v);
             build(&mut v);
-            if crc {
-                v.push(step("CRC-32 в конец dds_fw.hex", CRC_STEP, &[]));
+            if cs {
+                v.push(step("КС ПЗУ в конец dds_fw.hex и dds_fw_csReal.bin", CS_STEP, &[]));
             }
             target(&mut v, "Запись и сверка (avrdude, Atmel-ICE)", "flash");
         }
@@ -257,7 +257,14 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn start(root: PathBuf, kind: JobKind, preset: Preset, crc: bool, ctx: eframe::egui::Context) -> Job {
+    pub fn start(
+        root: PathBuf,
+        kind: JobKind,
+        preset: Preset,
+        cs: bool,
+        target: Option<u16>,
+        ctx: eframe::egui::Context,
+    ) -> Job {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let result = Arc::new(Mutex::new(None));
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -272,7 +279,7 @@ impl Job {
             cancel: cancel.clone(),
             finished: None,
         };
-        let all = steps(&root, kind, preset, crc);
+        let all = steps(&root, kind, preset, cs);
         std::thread::spawn(move || {
             let push = |s: String| {
                 lines.lock().unwrap().push(s);
@@ -284,14 +291,20 @@ impl Job {
                     out = Err("остановлено".into());
                     break;
                 }
-                if s.prog == CRC_STEP {
+                if s.prog == CS_STEP {
                     push(format!("▶ {}", s.title));
                 } else {
                     push(format!("▶ {}: {} {}", s.title, s.prog, s.args.join(" ")));
                 }
-                let r = if s.prog == CRC_STEP {
-                    crate::hexcrc::append_file(&hex_path(&root, preset)).map(|c| {
-                        push(format!("CRC-32 0x{:08X} за {} байт образа, записан в конец dds_fw.hex", c.crc, c.size));
+                let r = if s.prog == CS_STEP {
+                    crate::romsum::convert(&hex_path(&root, preset), target, true).map(|w| {
+                        push(format!(
+                            "КС {:04X}: сумма слов 0x00000–0x1FFFD, записана в 0x1FFFE (dds_fw.hex и dds_fw_csReal.bin), программа до 0x{:05X}",
+                            w.sum, w.end
+                        ));
+                        if let Some((t, fix)) = w.target {
+                            push(format!("dds_fw_cs.bin: целевая КС {t:04X}, слово подбора {fix:04X} сразу после программы"));
+                        }
                     })
                 } else {
                     run_step(&root, s, &lines, &child, &ctx)
@@ -524,16 +537,79 @@ pub fn reveal(p: &Path) -> Result<(), String> {
     r.map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Start the user's Code Master command with `{hex}` replaced by the firmware file.
-pub fn run_codemaster(template: &str, hex: &Path) -> Result<(), String> {
-    let t = template.trim();
-    if t.is_empty() {
-        return Err("команда Code Master не задана (настройки ниже)".into());
+/// A shortcut name that means Code Master: «Code Master», «CodeMaster-AVR», «code_master»…
+pub fn is_codemaster_name(name: &str) -> bool {
+    let n: String = name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+    n.contains("codemaster")
+}
+
+/// The desktops a Windows shortcut can be on: the user's, the OneDrive one, the public one.
+pub fn desktop_dirs() -> Vec<PathBuf> {
+    let mut v = vec![];
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) {
+        v.push(home.join("Desktop"));
+        v.push(home.join("OneDrive").join("Desktop"));
+        v.push(home.join("OneDrive").join("Рабочий стол"));
     }
-    let hex = hex.to_string_lossy();
-    let mut words = crate::editor::split(t).into_iter().map(|w| w.replace("{hex}", &hex));
-    let exe = words.next().unwrap_or_default();
-    Command::new(&exe).args(words).spawn().map(|_| ()).map_err(|e| format!("{exe}: {e}"))
+    if let Some(od) = std::env::var_os("OneDrive").map(PathBuf::from) {
+        v.push(od.join("Desktop"));
+    }
+    v.push(std::env::var_os("PUBLIC").map(PathBuf::from).unwrap_or_else(|| r"C:\Users\Public".into()).join("Desktop"));
+    v
+}
+
+/// The Code Master shortcut (.lnk) on one of `dirs`.
+pub fn find_codemaster_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        let mut hits: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")))
+            .filter(|p| p.file_stem().and_then(|n| n.to_str()).is_some_and(is_codemaster_name))
+            .collect();
+        hits.sort();
+        if let Some(h) = hits.into_iter().next() {
+            return Some(h);
+        }
+    }
+    None
+}
+
+/// The Code Master shortcut on the desktop (Windows).
+pub fn find_codemaster() -> Option<PathBuf> {
+    find_codemaster_in(&desktop_dirs())
+}
+
+/// PowerShell single-quoted string.
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Command line that starts the shortcut with the project as its argument
+/// (ShellExecute through PowerShell `Start-Process`, which follows .lnk files).
+pub fn codemaster_ps(shortcut: &Path, project: Option<&Path>) -> String {
+    let mut c = format!("Start-Process -FilePath {}", ps_quote(&shortcut.to_string_lossy()));
+    if let Some(p) = project {
+        // the argument goes to Code Master as one word, spaces included
+        c.push_str(&format!(" -ArgumentList {}", ps_quote(&format!("\"{}\"", p.to_string_lossy()))));
+    }
+    c
+}
+
+/// Open the Code Master project with the desktop shortcut (Windows only).
+pub fn open_codemaster(shortcut: &Path, project: Option<&Path>) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Code Master работает только на Windows".into());
+    }
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &codemaster_ps(shortcut, project)]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("powershell: {e}"))
 }
 
 #[cfg(test)]
@@ -546,9 +622,9 @@ mod tests {
         let s = steps(root, JobKind::BuildFlash, Preset::Release, true);
         assert_eq!(s[0].args, ["--preset", "avr-release"]);
         assert_eq!(s[1].args, ["--build", "--preset", "avr-release"]);
-        assert_eq!(s[2].prog, CRC_STEP, "CRC goes into the .hex before it is flashed");
+        assert_eq!(s[2].prog, CS_STEP, "the checksum goes into the .hex before it is flashed");
         assert_eq!(s[3].args, ["--build", "--preset", "avr-release", "--target", "flash"]);
-        assert!(steps(root, JobKind::Build, Preset::Debug, false).iter().all(|s| s.prog != CRC_STEP));
+        assert!(steps(root, JobKind::Build, Preset::Debug, false).iter().all(|s| s.prog != CS_STEP));
         assert_eq!(steps(root, JobKind::Probe, Preset::Debug, true).last().unwrap().args.last().unwrap(), "probe");
         assert_eq!(steps(root, JobKind::Tests, Preset::Debug, true).last().unwrap().prog, "ctest");
         // fuses are never written from the studio
@@ -594,7 +670,7 @@ mod tests {
         if !have_tool("cmake") || !have_tool("ninja") {
             return;
         }
-        let job = Job::start(root, JobKind::Tests, Preset::Debug, false, eframe::egui::Context::default());
+        let job = Job::start(root, JobKind::Tests, Preset::Debug, false, None, eframe::egui::Context::default());
         let t0 = Instant::now();
         while job.running() && t0.elapsed().as_secs() < 240 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -604,14 +680,14 @@ mod tests {
         assert!(text.contains("tests passed"), "{text}");
     }
 
-    /// Real avr-gcc build with the CRC step (skipped without avr-gcc).
+    /// Real avr-gcc build with the checksum step (skipped without avr-gcc).
     #[test]
     fn job_builds_hex_with_crc() {
         let Some(root) = default_root() else { return };
         if !have_tool("cmake") || !have_tool("avr-gcc") {
             return;
         }
-        let job = Job::start(root.clone(), JobKind::Build, Preset::Debug, true, eframe::egui::Context::default());
+        let job = Job::start(root.clone(), JobKind::Build, Preset::Debug, true, None, eframe::egui::Context::default());
         let t0 = Instant::now();
         while job.running() && t0.elapsed().as_secs() < 300 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -620,6 +696,34 @@ mod tests {
         assert_eq!(job.outcome(), Some(Ok(())), "{text}");
         assert!(!memory_usage(&job.text()).is_empty() || text.contains("no work to do"), "{text}");
         let hex = std::fs::read_to_string(hex_path(&root, Preset::Debug)).unwrap();
-        assert!(crate::hexcrc::check(&hex).unwrap().has_trailer, "{text}");
+        assert!(crate::romsum::parse(&hex).unwrap().ok(), "{text}");
+        assert!(hex_path(&root, Preset::Debug).with_file_name("dds_fw_csReal.bin").is_file());
+    }
+
+    #[test]
+    fn finds_codemaster_shortcut() {
+        assert!(is_codemaster_name("Code Master"));
+        assert!(is_codemaster_name("CodeMaster-AVR 3.1"));
+        assert!(!is_codemaster_name("Atmel Studio"));
+        let base = std::env::temp_dir().join(format!("dds-cm-{}", std::process::id()));
+        let (a, b) = (base.join("user"), base.join("public"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("Zed.lnk"), "").unwrap();
+        std::fs::write(b.join("Code Master AVR.lnk"), "").unwrap();
+        std::fs::write(b.join("codemaster.txt"), "").unwrap();
+        assert_eq!(find_codemaster_in(&[a.clone(), b.clone()]), Some(b.join("Code Master AVR.lnk")));
+        assert_eq!(find_codemaster_in(&[a]), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codemaster_command_line() {
+        let c = codemaster_ps(Path::new(r"C:\Users\m\Desktop\Code Master.lnk"), Some(Path::new(r"C:\P\it's dds.prj")));
+        assert_eq!(
+            c,
+            r#"Start-Process -FilePath 'C:\Users\m\Desktop\Code Master.lnk' -ArgumentList '"C:\P\it''s dds.prj"'"#
+        );
+        assert!(!codemaster_ps(Path::new("x.lnk"), None).contains("ArgumentList"));
     }
 }
